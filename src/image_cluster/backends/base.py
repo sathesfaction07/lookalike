@@ -1,45 +1,67 @@
+"""What every picture model has in common, and how a picture file becomes something it can read."""
+
 from abc import ABC, abstractmethod
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageChops, ImageOps
+
+Image.MAX_IMAGE_PIXELS = 100_000_000  # a small file can claim to be enormous; refuse those
+
+
+class PictureError(Exception):
+    """This one picture can't be used. The others can."""
+
+
+class ModelError(Exception):
+    """The model can't be used at all: not installed, no key, limit reached, no connection."""
 
 
 class EmbeddingBackend(ABC):
-    """Turns images into unit-length embedding vectors.
+    """Turns pictures into fingerprints: rows of numbers, close for pictures that look alike."""
 
-    Contract: ``embed_batch(paths)`` returns exactly one row per input path, in order. A row
-    for an image that could not be embedded is all-NaN. Callers drop those rows together with
-    their ids; a backend that silently skipped failures would shift every later id onto the
-    wrong vector, and that mislabelling would be saved into the index and checkpoint.
-    """
-
-    @property
-    @abstractmethod
-    def dimension(self) -> int: ...
+    name: str
+    batch_size = 16
+    is_remote = False  # pictures leave this computer
+    default_limit: int | None = None  # how many new pictures one run sends at most
 
     @abstractmethod
-    def embed_batch(self, image_paths: list[Path]) -> np.ndarray: ...
+    def embed(self, pictures: list[Image.Image]) -> np.ndarray:
+        """One row per picture, in order. Raises ModelError if it can't answer for all of them."""
 
 
-def aligned_unit_rows(rows: list[np.ndarray | None], dimension: int) -> np.ndarray:
-    """Stack per-image vectors into an (n, dimension) float32 array, one row per input.
-
-    ``None`` (a failed image) becomes an all-NaN row; every other row is scaled to unit
-    length so inner product equals cosine similarity.
-    """
-    out = np.full((len(rows), dimension), np.nan, dtype=np.float32)
-    for i, row in enumerate(rows):
-        if row is None:
-            continue
-        vec = np.asarray(row, dtype=np.float32).reshape(-1)
-        norm = float(np.linalg.norm(vec))
-        if norm > 0:
-            out[i] = vec / norm
-    return out
+def open_picture(path: Path) -> Image.Image:
+    """Open a file as a person sees it: upright, and on white where it is transparent."""
+    try:
+        with Image.open(path) as raw:
+            picture = ImageOps.exif_transpose(raw)
+            if picture.mode in ("RGBA", "LA", "PA") or "transparency" in picture.info:
+                picture = picture.convert("RGBA")
+                paper = Image.new("RGBA", picture.size, "white")
+                picture = Image.alpha_composite(paper, picture)
+            return picture.convert("RGB")
+    except Exception as e:  # Pillow raises many kinds for broken files
+        raise PictureError(f"can't be opened as a picture ({type(e).__name__})") from e
 
 
-def embedded_mask(embeddings: np.ndarray) -> np.ndarray:
-    """True for rows that hold a real embedding (not a failed image)."""
-    if embeddings.size == 0:
-        return np.zeros(embeddings.shape[0], dtype=bool)
-    return ~np.isnan(embeddings).any(axis=1)
+def trim(picture: Image.Image) -> Image.Image:
+    """Cut off an empty margin of one colour. Otherwise a border alone makes a picture look new."""
+    w, h = picture.size
+    corners = [picture.getpixel(at) for at in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+    if any(max(c) - min(c) > 12 for c in zip(*corners, strict=True)):
+        return picture
+    paper = Image.new("RGB", picture.size, corners[0])
+    differs = ImageChops.difference(picture, paper).convert("L").point(lambda v: 255 * (v > 16))
+    box = differs.getbbox()
+    if box is None or (box[2] - box[0]) * (box[3] - box[1]) < 0.05 * w * h:
+        return picture  # nothing but margin, or almost: then leave it alone
+    return picture.crop(box)
+
+
+def unit_rows(rows: np.ndarray) -> np.ndarray:
+    """Scale every row to length 1, so that multiplying two rows gives how alike they are."""
+    rows = np.asarray(rows, dtype=np.float32)
+    lengths = np.linalg.norm(rows, axis=1, keepdims=True)
+    if not np.isfinite(rows).all() or (lengths == 0).any():
+        raise ModelError("the model returned an unusable fingerprint")
+    return rows / lengths

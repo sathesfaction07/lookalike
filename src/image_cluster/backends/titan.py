@@ -1,44 +1,47 @@
-import base64
+"""Amazon Titan Multimodal Embeddings on Bedrock. Costs money, and the pictures are sent to AWS."""
+
 import json
-import logging
-from pathlib import Path
 
 import boto3
-import numpy as np
+from botocore.exceptions import BotoCoreError, ClientError
 
-from .base import EmbeddingBackend, aligned_unit_rows
+from .base import ModelError
+from .remote import BusyError, RemoteBackend
 
-logger = logging.getLogger("image_cluster")
+MODEL = "amazon.titan-embed-image-v1"
+WAIT_FOR = {
+    "ThrottlingException",
+    "ServiceUnavailableException",
+    "ModelTimeoutException",
+    "InternalServerException",
+}
 
 
-class TitanEmbeddingBackend(EmbeddingBackend):
-    def __init__(self, region: str = "us-east-1", **kwargs):
-        self.client = boto3.client("bedrock-runtime", region_name=region)
-        self.model_id = "amazon.titan-embed-image-v1"
-        self._dimension = 1024
+class TitanBackend(RemoteBackend):
+    def __init__(
+        self,
+        name: str = "titan",
+        region: str = "us-east-1",
+        client=None,
+        sleep=None,
+        **_,  # fmt: skip
+    ):
+        super().__init__(**({"sleep": sleep} if sleep else {}))
+        self.name = MODEL
+        self.client = client or boto3.client("bedrock-runtime", region_name=region)
 
-    @property
-    def dimension(self) -> int:
-        return self._dimension
-
-    def embed_batch(self, image_paths: list[Path]) -> np.ndarray:
-        return aligned_unit_rows([self._embed_one(p) for p in image_paths], self._dimension)
-
-    def _embed_one(self, path: Path) -> np.ndarray | None:
+    def _ask(self, jpeg: str) -> list[float]:
+        body = {"inputImage": jpeg, "embeddingConfig": {"outputEmbeddingLength": 1024}}
         try:
-            image_bytes = path.read_bytes()
-            body = json.dumps(
-                {
-                    "inputImage": base64.b64encode(image_bytes).decode("utf-8"),
-                    "embeddingConfig": {"outputEmbeddingLength": self._dimension},
-                }
+            reply = self.client.invoke_model(
+                modelId=MODEL, body=json.dumps(body), contentType="application/json"
             )
-
-            response = self.client.invoke_model(
-                modelId=self.model_id, body=body, contentType="application/json"
-            )
-            result = json.loads(response["body"].read())
-            return np.array(result["embedding"], dtype=np.float32)
-        except Exception as e:
-            logger.warning(f"Titan embed failed for {path.name}: {e}")
-            return None
+            return json.loads(reply["body"].read())["embedding"]
+        except ClientError as e:
+            error = e.response.get("Error", {})
+            why = f"{error.get('Code')}: {error.get('Message')}"
+            raise (BusyError if error.get("Code") in WAIT_FOR else ModelError)(why) from e
+        except BotoCoreError as e:  # no keys, no connection
+            raise ModelError(str(e)) from e
+        except (KeyError, TypeError, ValueError) as e:
+            raise ModelError("Titan's answer had no fingerprint in it") from e

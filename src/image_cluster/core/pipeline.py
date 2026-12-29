@@ -1,123 +1,88 @@
-import csv
-import logging
-import time
+"""From a list of products to groups of lookalikes."""
 
-import psutil
-from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from ..backends import get_embedding_backend
-from ..backends.base import embedded_mask
-from ..config import PipelineConfig
-from .checkpoint import CheckpointManager
-from .clusters import build_clusters, save_clusters
-from .downloader import ImageDownloader
-from .index import SimilarityIndex
-from .report import generate_report
+import numpy as np
+from PIL import Image
 
-logger = logging.getLogger("image_cluster")
+from ..backends import EmbeddingBackend, PictureError
+from ..backends.base import open_picture, trim
+from .catalogue import Item
+from .groups import Group, Link, find_links, make_groups
+from .store import Store, content_key
+
+Progress = Callable[[str, int, int], None]
 
 
-class ClusterPipeline:
-    def __init__(self, config: PipelineConfig):
-        self.config = config
-        self.checkpoint = CheckpointManager(config.checkpoint_dir)
-        self.downloader = ImageDownloader(config.output_path / ".cache", config.download_workers)
-        self.embedder = get_embedding_backend(
-            config.backend, region=config.aws_region, project_id=config.gcp_project
-        )
-        self.index = SimilarityIndex(
-            dimension=self.embedder.dimension, threshold=config.similarity_threshold
-        )
+@dataclass
+class Comparison:
+    items: list[Item]  # those that were compared
+    links: list[Link]  # numbers in `items`, and how alike
+    left_out: list[Item] = field(default_factory=list)
+    new_fingerprints: int = 0
 
-    def run(self) -> None:
-        start = time.time()
-        items = self._load_input()
-        logger.info(
-            f"Loaded {len(items)} items (backend={self.config.backend}, dim={self.embedder.dimension})"
-        )
+    def groups(self, threshold: float) -> list[Group]:
+        return make_groups(len(self.items), self.links, threshold)
 
-        if self.config.resume:
-            self.index.load(self.config.checkpoint_dir)
 
-        remaining = self.checkpoint.remaining([item["id"] for item in items])
-        remaining_items = [item for item in items if item["id"] in set(remaining)]
-        logger.info(
-            f"Remaining: {len(remaining_items)} (skipped {len(items) - len(remaining_items)})"
-        )
+def compare(
+    items: list[Item],
+    model: EmbeddingBackend,
+    store: Store,
+    threshold: float,
+    limit: int | None = None,
+    progress: Progress = lambda what, done, total: None,
+) -> Comparison:
+    """Find every pair at or above `threshold`. Items that can't be compared get a `problem`."""
+    keys: dict[str, str] = {}
+    for item in items:
+        if not item.problem and item.path is not None:
+            try:
+                keys[item.id] = content_key(item.path)
+            except OSError as e:
+                item.problem = f"could not be read ({e.strerror})"
 
-        batches = self._make_batches(remaining_items)
+    known = store.known()
+    new: dict[str, list[Item]] = {}  # content that has no fingerprint yet, and who has it
+    for item in items:
+        if not item.problem and keys[item.id] not in known:
+            new.setdefault(keys[item.id], []).append(item)
+    limit = model.default_limit if limit is None else limit
+    if limit is not None:
+        for key in list(new)[limit:]:
+            for item in new.pop(key):
+                item.problem = f"not sent: this run stops at {limit} new pictures (see --limit)"
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[bold]{task.description}"),
-            BarColumn(),
-            TextColumn("{task.completed}/{task.total}"),
-            TimeElapsedColumn(),
-        ) as progress:
-            task = progress.add_task("Processing", total=len(remaining_items))
+    waiting, done = list(new), 0
+    batch: list[tuple[str, Image.Image]] = []
+    for n, key in enumerate(waiting, 1):
+        try:
+            batch.append((key, trim(open_picture(new[key][0].path))))
+        except PictureError as e:
+            for item in new[key]:
+                item.problem = str(e)
+        if batch and (len(batch) == model.batch_size or n == len(waiting)):
+            store.add([k for k, _ in batch], model.embed([p for _, p in batch]))
+            done += len(batch)
+            batch = []
+        progress("Looking at new pictures", n, len(waiting))
 
-            for batch in batches:
-                self._process_batch(batch)
-                progress.advance(task, len(batch))
-                self._check_memory()
+    used = [i for i in items if not i.problem]
+    contents = list(dict.fromkeys(keys[i.id] for i in used))
+    rows = store.get(contents) if contents else np.zeros((0, 1), np.float32)
+    first: dict[str, int] = {}
+    links: list[Link] = []
+    for n, item in enumerate(used):
+        if keys[item.id] in first:
+            links.append((first[keys[item.id]], n, 1.0))  # the very same file
+        else:
+            first[keys[item.id]] = n
+    where = list(first.values())  # in the same order as `contents`
+    links += [(where[a], where[b], score) for a, b, score in find_links(rows, threshold)]
+    return Comparison(used, links, [i for i in items if i.problem], done)
 
-        self.checkpoint.save()
-        self.index.save(self.config.checkpoint_dir)
 
-        clusters = build_clusters(self.checkpoint.all_pairs)
-        save_clusters(clusters, self.config.output_path)
-
-        if self.config.report and clusters:
-            generate_report(clusters, self.config.output_path / ".cache", self.config.output_path)
-
-        elapsed = time.time() - start
-        logger.info(
-            f"Done in {elapsed:.1f}s — {len(items)} items, "
-            f"{len(clusters)} clusters, "
-            f"{sum(len(v) for v in clusters.values())} items in clusters"
-        )
-
-    def _load_input(self) -> list[dict]:
-        items = []
-        with open(self.config.input_path, encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                item_id = row.get("id") or row.get("product_id") or row.get("sku")
-                url = row.get("image_url") or row.get("url") or ""
-                local_path = row.get("local_path") or ""
-                if item_id:
-                    items.append({"id": item_id, "url": url, "local_path": local_path})
-        return items
-
-    def _make_batches(self, items: list[dict]) -> list[list[dict]]:
-        bs = self.config.batch_size
-        return [items[i : i + bs] for i in range(0, len(items), bs)]
-
-    def _process_batch(self, batch: list[dict]) -> None:
-        fetched = self.downloader.download_with_ids(batch)
-        if not fetched:
-            return
-
-        # Keep every id attached to its own image: a failed download or embedding drops the
-        # id with it, rather than shifting later ids onto the wrong vectors.
-        embeddings = self.embedder.embed_batch([path for _, path in fetched])
-        ok = embedded_mask(embeddings)
-        ids = [item_id for (item_id, _), keep in zip(fetched, ok, strict=True) if keep]
-        embeddings = embeddings[ok]
-        if embeddings.shape[0] == 0:
-            return
-
-        # against everything indexed so far, and within this batch
-        pairs = self.index.find_similar_pairs(embeddings, ids)
-        pairs += self.index.find_pairs_within(embeddings, ids)
-        self.index.add(ids, embeddings)
-        self.checkpoint.mark_batch(ids, pairs)
-
-    def _check_memory(self) -> None:
-        used_pct = psutil.virtual_memory().percent
-        if used_pct > 85:
-            old_bs = self.config.batch_size
-            self.config.batch_size = max(32, self.config.batch_size // 2)
-            logger.warning(
-                f"Memory at {used_pct}% — reducing batch size from {old_bs} to {self.config.batch_size}"
-            )
+def default_store(output: Path) -> Path:
+    return output / ".lookalike" / "fingerprints.sqlite"

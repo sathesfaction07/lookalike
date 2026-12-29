@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lookalike</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#d0d7de, #3d444d); --soft: light-dark(#f6f8fa, #151b23);
+  --quiet: light-dark(#57606a, #9198a1); --accent: light-dark(#0969da, #4493f8); }
+body { font: 1rem/1.5 system-ui, sans-serif; max-width: 62rem; margin: 2rem auto; padding: 0 1rem;
+  background: light-dark(#fff, #0d1117); color: light-dark(#1f2328, #f0f6fc); }
+h1 { font-size: 1.6rem; margin: 0; } h2 { font-size: 1.05rem; margin: 0; }
+p { margin: .4rem 0; } .quiet { color: var(--quiet); }
+#drop { display: block; margin: 1.5rem 0; padding: 2.5rem 1rem; text-align: center; cursor: pointer;
+  border: 2px dashed var(--line); border-radius: .5rem; background: var(--soft); }
+#drop:hover, #drop:focus-within, #drop.over { border-color: var(--accent); }
+#drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+progress, input[type=range] { width: 100%; accent-color: var(--accent); }
+#strict { display: grid; gap: .2rem; margin: 1.5rem 0; }
+#strict div { display: flex; justify-content: space-between; }
+section { border-top: 1px solid var(--line); padding: 1rem 0; }
+.row { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: .6rem; }
+figure { margin: 0; width: 8.5rem; } figcaption { font-size: .85rem; overflow-wrap: anywhere; }
+img { width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--soft); border-radius: .3rem; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Lookalike</h1>
+<p class="quiet">Finds pictures that show the same thing, even if they were cut, resized or recoloured.</p>
+<label id="drop"><input type="file" id="files" multiple accept="image/*">
+  <strong>Drop pictures here, or click to choose</strong><br>
+  <span class="quiet">Up to 500. They are deleted when the program is closed.</span></label>
+<div id="busy" hidden><p id="what" role="status"></p><progress id="bar"></progress></div>
+<p id="error" role="alert" hidden></p>
+<div id="results" hidden>
+  <label id="strict"><span>How alike must two pictures be? <strong id="value"></strong></span>
+    <input type="range" id="slider" min="0.5" max="1" step="0.01" value="0.91">
+    <div class="quiet"><span>looser: more in a group</span><span>stricter: fewer</span></div></label>
+  <p id="summary" role="status"></p>
+  <div id="groups"></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const make = (tag, text) => { const e = document.createElement(tag); if (text) e.textContent = text; return e; };
+let job = null, turn = 0;
+
+function fail(message) {
+  $("busy").hidden = true; $("error").hidden = false; $("error").textContent = message;
+}
+async function ask(url, options) {
+  const reply = await fetch(url, options);
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Something went wrong.");
+  return data;
+}
+async function add(files) {
+  if (!files.length) return;
+  const mine = ++turn, form = new FormData();
+  for (const f of files) form.append("pictures", f, f.name);
+  $("error").hidden = $("results").hidden = true; $("busy").hidden = false;
+  $("bar").removeAttribute("value"); $("what").textContent = "Adding the pictures";
+  try {
+    const id = (await ask("/api/jobs", { method: "POST", body: form })).job;
+    for (;;) {
+      const s = await ask(`/api/jobs/${id}`);
+      if (mine !== turn) return;
+      if (s.state === "failed") return fail(s.error);
+      if (s.state === "done") break;
+      $("what").textContent = s.done ? `Looking at the pictures: ${s.done} of ${s.total}` : "Loading the model. The first time it is downloaded.";
+      if (s.done) { $("bar").max = s.total; $("bar").value = s.done; }
+      await new Promise(r => setTimeout(r, 400));
+    }
+    job = id; $("busy").hidden = true; $("results").hidden = false;
+    await show();
+  } catch (e) { if (mine === turn) fail(e.message); }
+}
+let latest = 0;
+async function show() {
+  const mine = ++latest, threshold = $("slider").value;
+  $("value").textContent = `${Math.round(threshold * 100)}%`;
+  let data;
+  try { data = await ask(`/api/jobs/${job}/groups?threshold=${threshold}`); }
+  catch (e) { return fail(e.message); }
+  if (mine !== latest) return;
+  const inGroups = data.groups.reduce((sum, g) => sum + g.members.length, 0);
+  $("summary").textContent = data.groups.length
+    ? `${data.compared} pictures compared. ${data.groups.length} ${data.groups.length === 1 ? "group" : "groups"} with ${inGroups} pictures.`
+    : `${data.compared} pictures compared. None are this much alike. Try a looser setting.`;
+  $("groups").replaceChildren(...data.groups.map((g, i) => {
+    const box = make("section"), row = make("div"); row.className = "row";
+    box.append(make("h2", `Group ${i + 1}: ${g.members.length} pictures`));
+    const link = make("p", `Weakest link: ${Math.round(g.weakest_link * 100)}% alike`); link.className = "quiet"; box.append(link);
+    for (const m of g.members) {
+      const f = make("figure"), img = make("img");
+      img.src = `/api/jobs/${job}/pictures/${m.n}`; img.alt = m.name; img.loading = "lazy";
+      f.append(img, make("figcaption", m.name)); row.append(f);
+    }
+    box.append(row); return box;
+  }));
+  if (data.left_out.length) {
+    const box = make("section"), list = make("ul");
+    box.append(make("h2", `Not compared: ${data.left_out.length}`));
+    for (const x of data.left_out) list.append(make("li", `${x.name}: ${x.reason}`));
+    box.append(list); $("groups").append(box);
+  }
+}
+$("files").onchange = e => { add([...e.target.files]); e.target.value = ""; };
+$("slider").oninput = show;
+const drop = $("drop");
+drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); add([...e.dataTransfer.files]); };
+</script>
+</body>
+</html>

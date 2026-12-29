@@ -1,32 +1,55 @@
+import csv
+
 import numpy as np
 import pytest
+from PIL import Image
+
+from image_cluster.backends import EmbeddingBackend
+
+
+class ColourModel(EmbeddingBackend):
+    """Stands in for the picture model: two pictures are alike if their colours are."""
+
+    name = "colours"
+    batch_size = 2
+
+    def __init__(self):
+        self.seen = 0
+        self.stop_after = None
+
+    def embed(self, pictures):
+        if self.stop_after is not None and self.seen >= self.stop_after:
+            raise KeyboardInterrupt
+        self.seen += len(pictures)
+        rows = np.array([p.resize((1, 1)).getpixel((0, 0)) for p in pictures], np.float32) + 1
+        return rows / np.linalg.norm(rows, axis=1, keepdims=True)
 
 
 @pytest.fixture
-def tmp_checkpoint(tmp_path):
-    return tmp_path / "checkpoints"
+def model():
+    return ColourModel()
 
 
 @pytest.fixture
-def sample_embeddings():
-    rng = np.random.default_rng(42)
-    vecs = rng.standard_normal((10, 1280)).astype(np.float32)
-    vecs = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
-    return vecs
+def paint(tmp_path):
+    def paint(name, colour, size=(20, 20), mode="RGB"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new(mode, size, colour).save(path)
+        return path
+
+    return paint
 
 
 @pytest.fixture
-def sample_ids():
-    return [f"IMG-{i:04d}" for i in range(10)]
+def sheet(tmp_path):
+    def sheet(rows, columns=("id", "local_path"), encoding="utf-8"):
+        path = tmp_path / "catalogue.csv"
+        with open(path, "w", newline="", encoding=encoding) as f:
+            csv.writer(f).writerows([columns, *rows])
+        return path
+
+    return sheet
 
 
-@pytest.fixture
-def sample_csv(tmp_path):
-    csv_file = tmp_path / "input.csv"
-    csv_file.write_text(
-        "id,image_url,local_path\n"
-        "IMG-0001,https://example.com/1.jpg,\n"
-        "IMG-0002,https://example.com/2.jpg,\n"
-        "IMG-0003,,\n"
-    )
-    return csv_file
+RED, ALMOST_RED, ORANGE, GREEN = (200, 10, 10), (201, 12, 10), (200, 60, 10), (10, 200, 10)

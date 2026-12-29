@@ -1,32 +1,27 @@
 from importlib import import_module
 
-from .base import EmbeddingBackend
+from .base import EmbeddingBackend, ModelError, PictureError
 
-# Backends are imported only when requested. Titan needs boto3 and Vertex needs the Google SDK,
-# both optional extras (`pip install lookalike[titan]` / `[vertex]`); importing every backend
-# here made boto3 mandatory in practice, so a default install failed on the first import.
+# Loaded only when asked for: torch is large, and boto3 is only needed for Titan.
 BACKENDS = {
-    "local": "image_cluster.backends.local:LocalEmbeddingBackend",
-    "titan": "image_cluster.backends.titan:TitanEmbeddingBackend",
-    "vertex": "image_cluster.backends.vertex:VertexEmbeddingBackend",
+    "resnet50": ("local", "LocalBackend"),
+    "efficientnet_b0": ("local", "LocalBackend"),
+    "gemini": ("gemini", "GeminiBackend"),
+    "titan": ("titan", "TitanBackend"),
 }
+INSTALL = {"boto3": 'pip install -e ".[titan]"'}
 
-EXTRAS = {"titan": "titan", "vertex": "vertex"}
 
-
-def get_embedding_backend(name: str, **kwargs) -> EmbeddingBackend:
-    target = BACKENDS.get(name)
-    if not target:
-        available = ", ".join(BACKENDS.keys())
-        raise ValueError(f"Unknown embedding backend: {name}. Available: {available}")
-    module_name, class_name = target.split(":")
+def get_embedding_backend(name: str, **options) -> EmbeddingBackend:
+    if name not in BACKENDS:
+        raise ModelError(f"There is no model {name!r}. There are: {', '.join(BACKENDS)}")
+    module, kind = BACKENDS[name]
     try:
-        module = import_module(module_name)
+        found = import_module(f"{__name__}.{module}")
     except ImportError as e:
-        extra = EXTRAS.get(name)
-        hint = f" Install it with: pip install 'lookalike[{extra}]'" if extra else ""
-        raise ModuleNotFoundError(f"The '{name}' backend needs {e.name}.{hint}") from e
-    return getattr(module, class_name)(**kwargs)
+        hint = INSTALL.get(e.name or "", "pip install -e .")
+        raise ModelError(f"{name} needs {e.name}. Install it with: {hint}") from e
+    return getattr(found, kind)(name=name, **options)
 
 
-__all__ = ["BACKENDS", "EmbeddingBackend", "get_embedding_backend"]
+__all__ = ["BACKENDS", "EmbeddingBackend", "ModelError", "PictureError", "get_embedding_backend"]

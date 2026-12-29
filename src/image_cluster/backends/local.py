@@ -1,16 +1,22 @@
-import logging
-from pathlib import Path
+"""Models that run on this computer. The first use downloads the model once; pictures stay here."""
 
 import numpy as np
 import torch
 from PIL import Image
 from torchvision import models, transforms
 
-from .base import EmbeddingBackend, aligned_unit_rows
+from .base import EmbeddingBackend, ModelError, unit_rows
 
-logger = logging.getLogger("image_cluster")
-
-TRANSFORM = transforms.Compose(
+# name: (how to build it, its trained weights, the last layer, which we take off)
+MODELS = {
+    "resnet50": (models.resnet50, models.ResNet50_Weights.IMAGENET1K_V1, "fc"),
+    "efficientnet_b0": (
+        models.efficientnet_b0,
+        models.EfficientNet_B0_Weights.IMAGENET1K_V1,
+        "classifier",
+    ),
+}
+PREPARE = transforms.Compose(
     [
         transforms.Resize((224, 224)),
         transforms.ToTensor(),
@@ -19,39 +25,22 @@ TRANSFORM = transforms.Compose(
 )
 
 
-class LocalEmbeddingBackend(EmbeddingBackend):
-    def __init__(self, **kwargs):
+class LocalBackend(EmbeddingBackend):
+    batch_size = 32
+
+    def __init__(self, name: str = "resnet50", **_):
+        self.name = name
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.model = self._load_model()
-        self._dimension = 1280
-
-    @property
-    def dimension(self) -> int:
-        return self._dimension
-
-    def _load_model(self) -> torch.nn.Module:
-        model = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.DEFAULT)
-        model.classifier = torch.nn.Identity()
-        model = model.to(self.device)
-        model.eval()
-        logger.info(f"EfficientNet-B0 loaded on {self.device}")
-        return model
-
-    def embed_batch(self, image_paths: list[Path]) -> np.ndarray:
-        tensors = [self._load_image(path) for path in image_paths]
-        loaded = [t for t in tensors if t is not None]
-        rows: list[np.ndarray | None] = [None] * len(image_paths)
-        if loaded:
-            batch = torch.stack(loaded).to(self.device)
-            with torch.no_grad():
-                vectors = iter(self.model(batch).cpu().numpy())
-            rows = [next(vectors) if t is not None else None for t in tensors]
-        return aligned_unit_rows(rows, self._dimension)
-
-    def _load_image(self, path: Path) -> torch.Tensor | None:
+        build, weights, last = MODELS[name]
         try:
-            img = Image.open(path).convert("RGB")
-            return TRANSFORM(img)
-        except Exception as e:
-            logger.warning(f"Failed to load {path}: {e}")
-            return None
+            model = build(weights=weights)
+        except OSError as e:  # includes a failed download
+            raise ModelError(f"the model {name} could not be downloaded: {e}") from e
+        # The last layer names what is in the picture. What comes before it describes how it looks.
+        setattr(model, last, torch.nn.Identity())
+        self.model = model.to(self.device).eval()
+
+    def embed(self, pictures: list[Image.Image]) -> np.ndarray:
+        batch = torch.stack([PREPARE(p) for p in pictures]).to(self.device)
+        with torch.inference_mode():
+            return unit_rows(self.model(batch).cpu().numpy())

@@ -1,83 +1,122 @@
+"""The results as two files: one for programs (JSON) and one for people (a page with pictures)."""
+
 import base64
-import logging
+import html
+import io
+import json
 from pathlib import Path
 
-logger = logging.getLogger("image_cluster")
+from ..backends.base import PictureError, open_picture
+from .groups import Group
+from .pipeline import Comparison
 
-HTML_TEMPLATE = """<!DOCTYPE html>
-<html>
+SHOWN_GROUPS, SHOWN_MEMBERS = 50, 12
+
+PAGE = """<!DOCTYPE html>
+<html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Image Cluster Report</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pictures that look alike</title>
 <style>
-body {{ font-family: -apple-system, sans-serif; background: #1a1a2e; color: #e0e0e0; padding: 24px; }}
-h1 {{ font-size: 20px; margin-bottom: 8px; }}
-.summary {{ font-size: 13px; color: #888; margin-bottom: 24px; }}
-.cluster {{ background: #16213e; border-radius: 8px; padding: 16px; margin-bottom: 16px; }}
-.cluster-header {{ font-size: 14px; font-weight: bold; margin-bottom: 10px; }}
-.cluster-images {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-.cluster-images img {{ width: 120px; height: 120px; object-fit: cover; border-radius: 4px; border: 1px solid #333; }}
-.cluster-id {{ font-size: 11px; color: #666; margin-top: 4px; text-align: center; }}
+body {{ font: 16px/1.5 system-ui, sans-serif; color: #1f2328; background: #fff; margin: 2rem auto;
+  max-width: 64rem; padding: 0 1rem; }}
+section {{ border-top: 1px solid #d0d7de; padding: 1rem 0; }}
+h1 {{ font-size: 1.5rem; }} h2 {{ font-size: 1.1rem; margin: 0 0 .5rem; }}
+p {{ color: #57606a; }}
+.row {{ display: flex; flex-wrap: wrap; gap: .75rem; }}
+figure {{ margin: 0; width: 9rem; }}
+img {{ width: 9rem; height: 9rem; object-fit: contain; background: #f6f8fa; }}
+figcaption {{ font-size: .85rem; overflow-wrap: anywhere; }}
 </style>
 </head>
 <body>
-<h1>Image Cluster Report</h1>
-<p class="summary">{summary}</p>
-{clusters_html}
+<h1>Pictures that look alike</h1>
+<p>{summary}</p>
+{groups}
+{left_out}
 </body>
-</html>"""
+</html>
+"""
 
 
-def generate_report(clusters: dict[str, list[str]], cache_dir: Path, output_path: Path) -> None:
-    sorted_clusters = sorted(clusters.items(), key=lambda x: -len(x[1]))
+def save_json(
+    result: Comparison, groups: list[Group], threshold: float, model: str, output: Path
+) -> Path:
+    data = {
+        "model": model,
+        "threshold": threshold,
+        "compared": len(result.items),
+        "total_clusters": len(groups),
+        "total_items_in_clusters": sum(len(g.members) for g in groups),
+        "clusters": [
+            {
+                "id": n,
+                "size": len(g.members),
+                "representative": result.items[g.members[0]].id,
+                "weakest_link": round(g.weakest_link, 4),
+                "members": [result.items[m].id for m in g.members],
+            }
+            for n, g in enumerate(groups, 1)
+        ],
+        "not_compared": [{"id": i.id, "reason": i.problem} for i in result.left_out],
+    }
+    place = output / "clusters.json"
+    place.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return place
 
-    summary = f"{len(clusters)} clusters, {sum(len(v) for v in clusters.values())} items total"
-    clusters_html_parts = []
 
-    for i, (representative, members) in enumerate(sorted_clusters[:50]):
-        images_html = []
-        for member_id in members[:12]:
-            img_path = _find_image(member_id, cache_dir)
-            if img_path:
-                img_data = _encode_thumbnail(img_path)
-                images_html.append(
-                    f'<div><img src="data:image/jpeg;base64,{img_data}"><div class="cluster-id">{member_id}</div></div>'
-                )
-            else:
-                images_html.append(f'<div class="cluster-id">{member_id}</div>')
+def thumbnail(path: Path, size: int = 200) -> bytes:
+    picture = open_picture(path)
+    picture.thumbnail((size, size))
+    file = io.BytesIO()
+    picture.save(file, format="JPEG", quality=80)
+    return file.getvalue()
 
-        overflow = ""
-        if len(members) > 12:
-            overflow = f'<div class="cluster-id">+{len(members) - 12} more</div>'
 
-        clusters_html_parts.append(
-            f'<div class="cluster">'
-            f'<div class="cluster-header">Cluster {i + 1} ({len(members)} items)</div>'
-            f'<div class="cluster-images">{"".join(images_html)}{overflow}</div>'
-            f"</div>"
+def _figure(result: Comparison, member: int) -> str:
+    item = result.items[member]
+    name = html.escape(item.id)
+    try:
+        data = base64.b64encode(thumbnail(item.path)).decode("ascii")
+    except PictureError:
+        return f"<figure><figcaption>{name} (can't be shown)</figcaption></figure>"
+    return (
+        f'<figure><img src="data:image/jpeg;base64,{data}" alt="{name}">'
+        f"<figcaption>{name}</figcaption></figure>"
+    )
+
+
+def save_page(
+    result: Comparison, groups: list[Group], threshold: float, model: str, output: Path
+) -> Path:
+    parts = []
+    for n, g in enumerate(groups[:SHOWN_GROUPS], 1):
+        pictures = "".join(_figure(result, m) for m in g.members[:SHOWN_MEMBERS])
+        more = len(g.members) - SHOWN_MEMBERS
+        parts.append(
+            f"<section><h2>Group {n}: {len(g.members)} pictures</h2>"
+            f"<p>Weakest link {g.weakest_link:.0%} alike</p>"
+            f'<div class="row">{pictures}</div>'
+            + (f"<p>and {more} more</p>" if more > 0 else "")
+            + "</section>"
         )
-
-    html = HTML_TEMPLATE.format(summary=summary, clusters_html="\n".join(clusters_html_parts))
-    report_path = output_path / "report.html"
-    report_path.write_text(html, encoding="utf-8")
-    logger.info(f"Report written to {report_path}")
-
-
-def _find_image(item_id: str, cache_dir: Path) -> Path | None:
-    for ext in (".jpg", ".png", ".jpeg"):
-        path = cache_dir / f"{item_id}{ext}"
-        if path.exists():
-            return path
-    return None
-
-
-def _encode_thumbnail(path: Path, max_size: int = 150) -> str:
-    import io
-
-    from PIL import Image
-
-    img = Image.open(path)
-    img.thumbnail((max_size, max_size))
-    buffer = io.BytesIO()
-    img.save(buffer, format="JPEG", quality=70)
-    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+    if len(groups) > SHOWN_GROUPS:
+        parts.append(f"<p>{len(groups) - SHOWN_GROUPS} more groups are in clusters.json.</p>")
+    missed = ""
+    if result.left_out:
+        lines = "".join(
+            f"<li>{html.escape(i.id)}: {html.escape(i.problem)}</li>" for i in result.left_out[:200]
+        )
+        missed = f"<section><h2>Not compared: {len(result.left_out)}</h2><ul>{lines}</ul></section>"
+    grouped = sum(len(g.members) for g in groups)
+    summary = (
+        f"{len(result.items)} pictures compared with {html.escape(model)}. {len(groups)} groups "
+        f"with {grouped} pictures are at least {threshold:.0%} alike. Alike is not the same as "
+        "copied: please look before acting on it."
+    )
+    place = output / "report.html"
+    place.write_text(
+        PAGE.format(summary=summary, groups="\n".join(parts), left_out=missed), encoding="utf-8"
+    )
+    return place

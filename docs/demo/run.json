@@ -1,55 +1,77 @@
 {
+ "model": "resnet50",
  "exact_copies": 0,
- "how_alike": {
-  "mug / mug, cropped": 0.979,
-  "mug / mug, cream paper": 0.97,
-  "mug / lamp": 0.74,
-  "mug, cropped / mug, cream paper": 0.95,
-  "mug, cropped / lamp": 0.725,
-  "mug, cream paper / lamp": 0.739
- },
  "groups": {
   "0.7": [
-   [
-    "lamp",
-    "mug",
-    "mug, cream paper",
-    "mug, cropped"
-   ]
-  ],
-  "0.75": [
-   [
-    "mug",
-    "mug, cream paper",
-    "mug, cropped"
-   ]
+   {
+    "members": [
+     "clock",
+     "lamp",
+     "mug-cream-paper",
+     "mug-cropped",
+     "mug",
+     "red-mug"
+    ],
+    "weakest_link": 0.726
+   }
   ],
   "0.8": [
-   [
-    "mug",
-    "mug, cream paper",
-    "mug, cropped"
-   ]
-  ],
-  "0.85": [
-   [
-    "mug",
-    "mug, cream paper",
-    "mug, cropped"
-   ]
+   {
+    "members": [
+     "mug-cream-paper",
+     "mug-cropped",
+     "mug",
+     "red-mug"
+    ],
+    "weakest_link": 0.957
+   }
   ],
   "0.91": [
-   [
-    "mug",
-    "mug, cream paper",
-    "mug, cropped"
-   ]
+   {
+    "members": [
+     "mug-cream-paper",
+     "mug-cropped",
+     "mug",
+     "red-mug"
+    ],
+    "weakest_link": 0.957
+   }
   ],
   "0.97": [
-   [
-    "mug",
-    "mug, cropped"
-   ]
+   {
+    "members": [
+     "mug-cream-paper",
+     "mug-cropped",
+     "mug"
+    ],
+    "weakest_link": 0.989
+   }
+  ],
+  "0.98": [
+   {
+    "members": [
+     "mug-cream-paper",
+     "mug-cropped",
+     "mug"
+    ],
+    "weakest_link": 0.989
+   }
+  ],
+  "0.99": [
+   {
+    "members": [
+     "mug-cropped",
+     "mug"
+    ],
+    "weakest_link": 0.996
+   }
   ]
+ },
+ "links": {
+  "mug-cropped / mug": 0.996,
+  "mug-cream-paper / mug": 0.989,
+  "mug-cropped / red-mug": 0.957,
+  "lamp / mug-cream-paper": 0.749,
+  "clock / mug": 0.726
  }
 }

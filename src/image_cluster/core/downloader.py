@@ -1,54 +1,57 @@
-import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Fetches pictures from web addresses, once each."""
+
+import hashlib
+import os
+import tempfile
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.request import urlretrieve
 
-logger = logging.getLogger("image_cluster")
+from ..backends.base import PictureError, open_picture
+from .catalogue import Item
+
+MAX_BYTES = 25_000_000
 
 
-class ImageDownloader:
-    def __init__(self, cache_dir: Path, max_workers: int = 8):
-        self.cache_dir = cache_dir
-        self.max_workers = max_workers
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+class Downloader:
+    def __init__(self, folder: Path, workers: int = 8, timeout: float = 20):
+        self.folder, self.workers, self.timeout = folder, workers, timeout
 
-    def download_batch(self, items: list[dict]) -> list[Path]:
-        return [path for _, path in self.download_with_ids(items)]
+    def fetch_all(self, items: list[Item], progress=lambda done, total: None) -> None:
+        """Give every item with an address its file, or say what is wrong with it."""
+        wanted = [i for i in items if i.path is None and i.url and not i.problem]
+        with ThreadPoolExecutor(self.workers) as pool:
+            for done, _ in enumerate(pool.map(self._fetch, wanted), 1):
+                progress(done, len(wanted))
 
-    def download_with_ids(self, items: list[dict]) -> list[tuple[str, Path]]:
-        """(item id, local path) for every item that could be fetched, in input order.
+    def _fetch(self, item: Item) -> None:
+        # Named after the address: a new address for the same product is a new picture.
+        place = self.folder / hashlib.sha256(item.url.encode("utf-8")).hexdigest()
+        try:
+            if not place.exists():
+                self._download(item.url, place)
+            item.path = place
+        except PictureError as e:
+            item.problem = f"the address gave no picture: {e}"
+        except (OSError, ValueError) as e:
+            item.problem = f"could not be downloaded ({e})"
 
-        Items that fail are left out *with* their id, so callers never have to guess which
-        path belongs to which item.
-        """
-        results: list[Path | None] = [None] * len(items)
-
-        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            futures = {}
-            for i, item in enumerate(items):
-                url = item.get("url", "")
-                local_path = item.get("local_path", "")
-
-                if local_path and Path(local_path).exists():
-                    results[i] = Path(local_path)
-                    continue
-
-                if url:
-                    cached = self.cache_dir / f"{item['id']}.jpg"
-                    if cached.exists():
-                        results[i] = cached
-                        continue
-                    futures[pool.submit(self._download_one, url, cached)] = i
-
-            for future in as_completed(futures):
-                idx = futures[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    logger.warning(f"Download failed for item {items[idx]['id']}: {e}")
-
-        return [(item["id"], p) for item, p in zip(items, results, strict=True) if p is not None]
-
-    def _download_one(self, url: str, dest: Path) -> Path:
-        urlretrieve(url, dest)
-        return dest
+    def _download(self, url: str, place: Path) -> None:
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("only http and https addresses are allowed")
+        request = urllib.request.Request(url, headers={"User-Agent": "lookalike"})
+        with urllib.request.urlopen(request, timeout=self.timeout) as reply:
+            data = reply.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("larger than 25 MB")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        # Written elsewhere first and moved when it is whole and really a picture.
+        number, name = tempfile.mkstemp(dir=self.folder, suffix=".part")
+        try:
+            with os.fdopen(number, "wb") as f:
+                f.write(data)
+            open_picture(Path(name))
+            os.replace(name, place)
+        except BaseException:
+            os.unlink(name)
+            raise
