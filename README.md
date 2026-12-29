@@ -10,6 +10,41 @@ A product catalog with half a million images accumulates duplicates — same pro
 
 ---
 
+## See it work
+
+Small changes to a picture hide it from an exact check. Looking at what is in the picture finds it again.
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/demo/demo-dark-narrow.svg">
+  <source media="(max-width: 600px)" srcset="docs/demo/demo-light-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo/demo-dark-wide.svg">
+  <img src="docs/demo/demo-light-wide.svg" width="860" alt="Lookalike demo: finding the same product photo on different listings. The same scenes are written out below.">
+</picture>
+
+<details>
+<summary>Read the demo as text</summary>
+
+**1. The same picture, changed a little.** Three listings: Are these the same product?
+
+- *Checking for exact copies:* No two files are identical. **✗ Finds nothing.**
+- *With Lookalike:* 95 to 98% alike. **✓ One group, for a person to check.**
+
+**2. A different product.** Two listings: And these?
+
+- *Checking for exact copies:* Not identical. **✓ Right, but it says that about everything.**
+- *With Lookalike:* 74% alike, below the 91% it asks for. **✓ Kept apart.**
+
+**3. The reviewer chooses how strict.** A slider on the review screen: How alike is alike enough?
+
+- *Set stricter, to 97%:* The mug on cream paper drops out. **✗ Misses one.**
+- *Set much looser, to 70%:* The lamp joins the mugs. **✗ Too loose. That’s why a person sets it.**
+
+It looks at what is in the picture, not at the file. The pictures were drawn for this demo. A similar picture model stood in for the usual one.
+
+The comparing and grouping are the real program: [run it yourself](docs/demo/run.py). The pictures were drawn for the demo. The project normally uses a picture model called EfficientNet; a similar one, ResNet-50, stood in for it here, so real percentages will differ.
+
+</details>
+
 ## How It Works
 
 1. **Load and download images** — reads CSV, downloads missing images in parallel (thread pool), caches locally

@@ -1,0 +1,55 @@
+{
+ "exact_copies": 0,
+ "how_alike": {
+  "mug / mug, cropped": 0.979,
+  "mug / mug, cream paper": 0.97,
+  "mug / lamp": 0.74,
+  "mug, cropped / mug, cream paper": 0.95,
+  "mug, cropped / lamp": 0.725,
+  "mug, cream paper / lamp": 0.739
+ },
+ "groups": {
+  "0.7": [
+   [
+    "lamp",
+    "mug",
+    "mug, cream paper",
+    "mug, cropped"
+   ]
+  ],
+  "0.75": [
+   [
+    "mug",
+    "mug, cream paper",
+    "mug, cropped"
+   ]
+  ],
+  "0.8": [
+   [
+    "mug",
+    "mug, cream paper",
+    "mug, cropped"
+   ]
+  ],
+  "0.85": [
+   [
+    "mug",
+    "mug, cream paper",
+    "mug, cropped"
+   ]
+  ],
+  "0.91": [
+   [
+    "mug",
+    "mug, cream paper",
+    "mug, cropped"
+   ]
+  ],
+  "0.97": [
+   [
+    "mug",
+    "mug, cropped"
+   ]
+  ]
+ }
+}
